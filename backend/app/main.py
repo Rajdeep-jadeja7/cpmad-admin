@@ -33,6 +33,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             response.headers["Cache-Control"] = "no-store"
         return response
 
+    @app.get("/", tags=["Health"])
     @app.get("/health", tags=["Health"])
     @app.get(f"{settings.api_v1_prefix}/health", tags=["Health"])
     def health_check() -> dict[str, str]:
