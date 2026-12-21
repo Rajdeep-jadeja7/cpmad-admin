@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.core.whatsapp_security import verify_webhook_signature
+from app.core.whatsapp_security import require_internal_api_key, verify_webhook_signature
 from app.db.session import get_db
 from app.models.conversation import Conversation
 from app.models.custom_cake import CustomCakeRequest
@@ -63,7 +63,7 @@ class QuotationCreatedPayload(BaseModel):
     cake_summary: str = "Custom Cake"
 
 
-@router.post("/internal/order-status-changed")
+@router.post("/internal/order-status-changed", dependencies=[Depends(require_internal_api_key)])
 async def notify_order_status_changed(payload: OrderStatusChangedPayload, db: Session = Depends(get_db)):
     tpl_service = TemplateService(db)
     template_map = {
@@ -84,7 +84,7 @@ async def notify_order_status_changed(payload: OrderStatusChangedPayload, db: Se
     return {"status": "notified"}
 
 
-@router.post("/internal/quotation-created")
+@router.post("/internal/quotation-created", dependencies=[Depends(require_internal_api_key)])
 async def notify_quotation_created(payload: QuotationCreatedPayload, db: Session = Depends(get_db)):
     req = db.query(CustomCakeRequest).filter(CustomCakeRequest.request_code == payload.request_code).first()
     if not req:

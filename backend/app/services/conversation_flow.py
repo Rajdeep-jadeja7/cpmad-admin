@@ -38,6 +38,24 @@ class ConversationFlow:
             conv.context_json = json.dumps(context)
         self.db.commit()
 
+    @staticmethod
+    def _priced_available_variants(product: dict) -> list[dict]:
+        return [
+            v for v in product.get("variants", [])
+            if v.get("is_available") and v.get("price") is not None
+        ]
+
+    @staticmethod
+    def _check_variant_stock(variant: dict, total_qty: int) -> tuple[bool, str]:
+        if not variant.get("is_available"):
+            return False, f"Weight {variant.get('weight')} is currently unavailable."
+        if variant.get("is_made_to_order", True):
+            return True, ""
+        stock = variant.get("stock_quantity")
+        if stock is not None and stock < total_qty:
+            return False, f"Sorry, only {stock} left in stock for {variant.get('weight')}."
+        return True, ""
+
     async def _send_main_menu(self, phone: str, conv: Conversation) -> None:
         self._set_state(conv, "MAIN_MENU", {})
         await self.wa.send_list(
@@ -63,6 +81,7 @@ class ConversationFlow:
     async def handle_message(self, phone: str, sender_name: str, message: dict) -> None:
         conv = self._get_or_create_conv(phone)
         msg_type = message.get("type")
+        wa_msg_id = message.get("id")
         text = message.get("text", {}).get("body", "").strip() if msg_type == "text" else ""
 
         if text.lower() in {"hi", "hello", "menu", "restart", "start"}:
@@ -110,12 +129,79 @@ class ConversationFlow:
         if conv.state == "BROWSE_PRODUCTS" and reply_id and reply_id.startswith("prod_"):
             prod_id = int(reply_id.split("_", 1)[1])
             product = await self.backend.get_product(prod_id)
-            if not product or not product.get("available", True):
+            variants = self._priced_available_variants(product) if product else []
+            if not product or not product.get("available") or not variants:
                 await self.wa.send_text(phone, "Sorry, that product is currently unavailable. Please choose another.")
                 return
-            context["selected_product"] = product
+
+            context["selected_product"] = {
+                "id": product["id"],
+                "product_code": product["product_code"],
+                "name": product["name"],
+            }
+            if len(variants) == 1:
+                v = variants[0]
+                context["selected_variant"] = {
+                    "id": v["id"],
+                    "weight": v["weight"],
+                    "price": v["price"],
+                }
+                self._set_state(conv, "SELECT_QUANTITY", context)
+                await self.wa.send_text(
+                    phone,
+                    f"You selected *{product['name']}* ({v['weight']}, ₹{v['price']:.2f}).\nHow many would you like?",
+                )
+                return
+
+            self._set_state(conv, "SELECT_VARIANT", context)
+            if len(variants) <= 3:
+                await self.wa.send_buttons(
+                    phone,
+                    f"Select weight for *{product['name']}*:",
+                    [(f"var_{v['id']}", f"{v['weight']} ₹{v['price']:.0f}") for v in variants],
+                )
+            else:
+                await self.wa.send_list(
+                    to=phone,
+                    header=product["name"][:60],
+                    body="Select your preferred weight:",
+                    button_label="Choose Weight",
+                    sections=[
+                        {
+                            "title": "Available Weights",
+                            "rows": [
+                                {
+                                    "id": f"var_{v['id']}",
+                                    "title": v["weight"][:24],
+                                    "description": f"₹{v['price']:.2f}",
+                                }
+                                for v in variants[:10]
+                            ],
+                        }
+                    ],
+                )
+            return
+
+        if conv.state == "SELECT_VARIANT" and reply_id and reply_id.startswith("var_"):
+            selected_vid = int(reply_id.split("_", 1)[1])
+            prod_ctx = context.get("selected_product") or {}
+            product = await self.backend.get_product(prod_ctx.get("id")) if prod_ctx.get("id") else None
+            variants = self._priced_available_variants(product) if product else []
+            matched = next((v for v in variants if v["id"] == selected_vid), None)
+            if not product or not product.get("available") or not matched:
+                await self.wa.send_text(phone, "Sorry, that weight is no longer available. Please choose another product.")
+                await self._show_products(phone, conv)
+                return
+            context["selected_variant"] = {
+                "id": matched["id"],
+                "weight": matched["weight"],
+                "price": matched["price"],
+            }
             self._set_state(conv, "SELECT_QUANTITY", context)
-            await self.wa.send_text(phone, f"You selected *{product['name']}* (₹{product['price']}).\nHow many would you like?")
+            await self.wa.send_text(
+                phone,
+                f"You selected *{product['name']}* ({matched['weight']}, ₹{matched['price']:.2f}).\nHow many would you like?",
+            )
             return
 
         if conv.state == "SELECT_QUANTITY" and text:
@@ -123,14 +209,45 @@ class ConversationFlow:
             if not qty:
                 await self.wa.send_text(phone, "Please enter a valid quantity (1 to 50).")
                 return
-            prod = context["selected_product"]
+            prod_ctx = context.get("selected_product") or {}
+            var_ctx = context.get("selected_variant") or {}
+            product = await self.backend.get_product(prod_ctx.get("id")) if prod_ctx.get("id") else None
+            variants = self._priced_available_variants(product) if product else []
+            live_variant = next((v for v in variants if v["id"] == var_ctx.get("id")), None)
+            if not product or not product.get("available") or not live_variant:
+                await self.wa.send_text(phone, "Sorry, that item is no longer available.")
+                await self._send_main_menu(phone, conv)
+                return
+
             cart = context.get("cart", [])
-            cart.append({"product_id": prod["id"], "name": prod["name"], "price": prod["price"], "quantity": qty})
+            existing_item = next(
+                (i for i in cart if i.get("product_id") == product["id"] and i.get("variant_id") == live_variant["id"]),
+                None,
+            )
+            combined_qty = (existing_item["quantity"] if existing_item else 0) + qty
+            ok, stock_msg = self._check_variant_stock(live_variant, combined_qty)
+            if not ok:
+                await self.wa.send_text(phone, stock_msg)
+                return
+
+            if existing_item:
+                existing_item["quantity"] = combined_qty
+            else:
+                cart.append({
+                    "product_id": product["id"],
+                    "product_code": product["product_code"],
+                    "variant_id": live_variant["id"],
+                    "weight": live_variant["weight"],
+                    "name": product["name"],
+                    "quantity": qty,
+                })
             context["cart"] = cart
+            context.pop("selected_product", None)
+            context.pop("selected_variant", None)
             self._set_state(conv, "SELECT_FULFILLMENT", context)
             await self.wa.send_buttons(
                 phone,
-                f"Added {qty} x {prod['name']} to your cart.\n\nWould you like to add more items or proceed?",
+                f"Added {qty} x {product['name']} ({live_variant['weight']}) to your cart.\n\nWould you like to add more items or proceed?",
                 [("add_more", "Add More"), ("checkout_pickup", "Pickup"), ("checkout_delivery", "Home Delivery")],
             )
             return
@@ -154,8 +271,31 @@ class ConversationFlow:
         if conv.state == "COLLECT_CUSTOMER_DETAILS" and text:
             context["fulfilment_details"] = text
             cart = context.get("cart", [])
-            total = sum(item["price"] * item["quantity"] for item in cart)
-            lines = "\n".join(f"{item['name']} - {item['quantity']}" for item in cart)
+            total = 0.0
+            summary_lines = []
+            for item in cart:
+                prod = await self.backend.get_product(item["product_id"])
+                variants = self._priced_available_variants(prod) if prod else []
+                live_var = next((v for v in variants if v["id"] == item.get("variant_id")), None)
+                if not prod or not prod.get("available") or not live_var:
+                    await self.wa.send_text(
+                        phone,
+                        f"Sorry, *{item.get('name', 'an item')}* ({item.get('weight', '')}) is no longer available. Please restart your order.",
+                    )
+                    await self._send_main_menu(phone, conv)
+                    return
+                ok, stock_msg = self._check_variant_stock(live_var, item["quantity"])
+                if not ok:
+                    await self.wa.send_text(phone, stock_msg)
+                    await self._send_main_menu(phone, conv)
+                    return
+                line_total = float(live_var["price"]) * item["quantity"]
+                total += line_total
+                summary_lines.append(
+                    f"{prod['name']} ({live_var['weight']}) - {item['quantity']} x ₹{live_var['price']:.2f}"
+                )
+
+            lines = "\n".join(summary_lines)
             summary = (
                 f"Your Order Summary\n\n{lines}\n\n"
                 f"Total: ₹{total:.2f}\n"
@@ -168,17 +308,28 @@ class ConversationFlow:
 
         if conv.state == "AWAITING_CONFIRMATION":
             if reply_id == "confirm_order":
-                order = await self.backend.create_order({
-                    "whatsapp_number": phone,
-                    "customer_name": sender_name,
-                    "items": context.get("cart", []),
-                    "fulfilment_type": context.get("fulfilment_type"),
-                    "fulfilment_details": context.get("fulfilment_details"),
-                })
+                idempotency_key = f"wa:{phone}:{wa_msg_id}" if wa_msg_id else None
+                try:
+                    order = await self.backend.create_order({
+                        "whatsapp_number": phone,
+                        "customer_name": sender_name,
+                        "items": context.get("cart", []),
+                        "fulfilment_type": context.get("fulfilment_type"),
+                        "fulfilment_details": context.get("fulfilment_details"),
+                        "idempotency_key": idempotency_key,
+                    })
+                except ValueError as exc:
+                    self._set_state(conv, "MAIN_MENU", {})
+                    await self.wa.send_text(phone, f"Could not place order: {exc}\n\nType *menu* to start again.")
+                    return
+
                 self._set_state(conv, "MAIN_MENU", {})
                 await self.wa.send_text(
                     phone,
-                    f"Order Confirmed! Order ID: *{order['order_id']}*\nStatus: {order['status']}\n\nType *menu* anytime to return to the main menu.",
+                    f"Order Confirmed! Order ID: *{order['order_id']}*\n"
+                    f"Total: ₹{order['final_total']:.2f}\n"
+                    f"Status: {order['status']}\n\n"
+                    "Type *menu* anytime to return to the main menu.",
                 )
                 return
             if reply_id == "cancel_flow":
@@ -285,14 +436,21 @@ class ConversationFlow:
             await self.wa.send_text(phone, "Sorry, no products are available right now.")
             return
         self._set_state(conv, "BROWSE_PRODUCTS", json.loads(conv.context_json or "{}"))
-        rows = [
-            {
+        rows = []
+        for p in products[:10]:
+            variants = self._priced_available_variants(p)
+            if len(variants) > 1:
+                min_price = min(v["price"] for v in variants)
+                desc = f"{len(variants)} weights from ₹{min_price:.0f}"
+            elif variants:
+                desc = f"{variants[0]['weight']} - ₹{variants[0]['price']:.2f}"
+            else:
+                desc = "Unavailable"
+            rows.append({
                 "id": f"prod_{p['id']}",
                 "title": p["name"][:24],
-                "description": f"{p.get('weight', '')} - ₹{p['price']}",
-            }
-            for p in products[:10]
-        ]
+                "description": desc,
+            })
         await self.wa.send_list(
             to=phone,
             header="BakeBridge Menu",

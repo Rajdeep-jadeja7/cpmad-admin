@@ -14,6 +14,16 @@ class MainBackendClient:
         self.products = ProductService(db)
         self.orders = OrderService(db)
 
+    def _serialize_variant(self, v) -> dict:
+        return {
+            "id": v.id,
+            "weight": v.weight,
+            "price": float(v.price) if v.price is not None else None,
+            "is_available": v.is_available,
+            "stock_quantity": v.stock_quantity,
+            "is_made_to_order": v.is_made_to_order,
+        }
+
     def _serialize_product(self, p) -> dict:
         priced_variants = [v for v in p.variants if v.price is not None and v.is_available]
         first_variant = priced_variants[0] if priced_variants else (p.variants[0] if p.variants else None)
@@ -21,13 +31,11 @@ class MainBackendClient:
             "id": p.id,
             "product_code": p.product_code,
             "name": p.name or p.product_code,
-            "weight": first_variant.weight if first_variant else "500 GM",
+            "variant_id": first_variant.id if first_variant else None,
+            "weight": first_variant.weight if first_variant else None,
             "price": float(first_variant.price) if first_variant and first_variant.price is not None else 0.0,
             "available": p.is_active and bool(priced_variants),
-            "variants": [
-                {"weight": v.weight, "price": float(v.price) if v.price is not None else None, "is_available": v.is_available}
-                for v in p.variants
-            ],
+            "variants": [self._serialize_variant(v) for v in p.variants],
         }
 
     async def get_products(self) -> list[dict]:
@@ -42,14 +50,22 @@ class MainBackendClient:
         return self._serialize_product(p) if p else None
 
     async def create_order(self, order_payload: dict) -> dict:
-        items = [
-            {
+        items = []
+        for item in order_payload.get("items", []):
+            variant_id = item.get("variant_id")
+            weight = item.get("weight") or item.get("selected_weight")
+            if variant_id is None and not weight:
+                raise ValueError(f"Missing variant/weight for product {item.get('product_id')}.")
+            entry = {
                 "product_id": item["product_id"],
-                "selected_weight": item.get("weight") or item.get("selected_weight") or "500 GM",
                 "quantity": item["quantity"],
             }
-            for item in order_payload.get("items", [])
-        ]
+            if variant_id is not None:
+                entry["variant_id"] = variant_id
+            if weight:
+                entry["selected_weight"] = weight
+            items.append(entry)
+
         order = self.orders.create_order(
             whatsapp_number=order_payload["whatsapp_number"],
             items=items,

@@ -2,24 +2,78 @@ import hashlib
 import hmac
 import json
 import os
+import pytest
 from fastapi.testclient import TestClient
 
-os.environ["DATABASE_URL"] = "sqlite:///./test_whatsapp_suite.db"
-
 from app.core.config import get_settings
-from app.db.session import Base, get_engine, reset_db_engine
+from app.db.session import Base, get_engine, get_session_factory, reset_db_engine
 from app.main import create_app
-
-get_settings.cache_clear()
-reset_db_engine()
-Base.metadata.create_all(bind=get_engine())
-app = create_app()
-client = TestClient(app)
+from app.models.bakery import Order, OrderItem, ProductVariant
+from app.models.conversation import Conversation, MessageLog
+from app.models.custom_cake import CustomCakeRequest
+from app.services.product_service import ProductService
 
 
-def test_whatsapp_webhook_verify_success():
+@pytest.fixture(scope="module")
+def wa_client(tmp_path_factory):
+    db_file = tmp_path_factory.mktemp("wa_db") / "test_wa.db"
+    prev_db = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = f"sqlite:///{db_file.as_posix()}"
+    get_settings.cache_clear()
+    reset_db_engine()
+    Base.metadata.create_all(bind=get_engine())
+    app = create_app()
+    with TestClient(app) as c:
+        yield c
+    reset_db_engine()
+    if prev_db is None:
+        os.environ.pop("DATABASE_URL", None)
+    else:
+        os.environ["DATABASE_URL"] = prev_db
+    get_settings.cache_clear()
+
+
+def _send_wa_event(client: TestClient, phone: str, msg_id: str, msg_body: dict, name: str = "Test Customer"):
+    return client.post(
+        "/api/v1/whatsapp/webhook",
+        json={
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "contacts": [{"profile": {"name": name}}],
+                                "messages": [{"from": phone, "id": msg_id, **msg_body}],
+                            }
+                        }
+                    ]
+                }
+            ]
+        },
+    )
+
+
+def _get_or_create_product(code: str, name: str, variants: list[dict]):
+    db = get_session_factory()()
+    try:
+        ps = ProductService(db)
+        prod = ps.get_by_code(code)
+        if not prod:
+            prod = ps.create_product(
+                product_code=code,
+                name=name,
+                is_active=True,
+                needs_review=False,
+                variants=variants,
+            )
+        return prod.id, [(v.id, v.weight, float(v.price)) for v in prod.variants]
+    finally:
+        db.close()
+
+
+def test_whatsapp_webhook_verify_success(wa_client):
     settings = get_settings()
-    resp = client.get(
+    resp = wa_client.get(
         "/api/v1/whatsapp/webhook",
         params={
             "hub.mode": "subscribe",
@@ -31,8 +85,8 @@ def test_whatsapp_webhook_verify_success():
     assert resp.text == "123456"
 
 
-def test_whatsapp_webhook_verify_invalid_token():
-    resp = client.get(
+def test_whatsapp_webhook_verify_invalid_token(wa_client):
+    resp = wa_client.get(
         "/api/v1/whatsapp/webhook",
         params={
             "hub.mode": "subscribe",
@@ -43,12 +97,12 @@ def test_whatsapp_webhook_verify_invalid_token():
     assert resp.status_code == 403
 
 
-def test_whatsapp_webhook_signature_validation(monkeypatch):
+def test_whatsapp_webhook_signature_validation(wa_client, monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "whatsapp_app_secret", "test_secret")
     body = json.dumps({"entry": []}).encode("utf-8")
 
-    resp_bad = client.post(
+    resp_bad = wa_client.post(
         "/api/v1/whatsapp/webhook",
         content=body,
         headers={"X-Hub-Signature-256": "sha256=invalid"},
@@ -56,7 +110,7 @@ def test_whatsapp_webhook_signature_validation(monkeypatch):
     assert resp_bad.status_code == 403
 
     sig = hmac.new(b"test_secret", body, hashlib.sha256).hexdigest()
-    resp_good = client.post(
+    resp_good = wa_client.post(
         "/api/v1/whatsapp/webhook",
         content=body,
         headers={"X-Hub-Signature-256": f"sha256={sig}"},
@@ -64,57 +118,126 @@ def test_whatsapp_webhook_signature_validation(monkeypatch):
     assert resp_good.status_code == 200
 
 
-def test_whatsapp_full_normal_order_flow(monkeypatch):
+def test_whatsapp_multi_variant_cart_and_order_persistence(wa_client, monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "whatsapp_app_secret", "")
     monkeypatch.setattr(settings, "whatsapp_access_token", "")
 
-    # Seed an active product in DB
-    from app.db.session import get_session_factory
-    from app.services.product_service import ProductService
-
-    db = get_session_factory()()
-    try:
-        ps = ProductService(db)
-        prod = ps.get_by_code("GK-TEST-01")
-        if not prod:
-            prod = ps.create_product(
-                product_code="GK-TEST-01",
-                name="Test Truffle",
-                is_active=True,
-                needs_review=False,
-                variants=[{"weight": "500 GM", "price": 500.0}],
-            )
-        prod_id = prod.id
-    finally:
-        db.close()
-
+    prod_id, variants = _get_or_create_product(
+        "GK-MULTI-01",
+        "Belgian Truffle",
+        [
+            {"weight": "500 GM", "price": 500.0},
+            {"weight": "1 KG", "price": 950.0},
+        ],
+    )
+    one_kg_id = next(vid for vid, w, _ in variants if w == "1 KG")
     phone = "919876543210"
 
-    def send_ev(msg_id: str, msg_body: dict):
-        return client.post(
-            "/api/v1/whatsapp/webhook",
-            json={
-                "entry": [
-                    {
-                        "changes": [
-                            {
-                                "value": {
-                                    "contacts": [{"profile": {"name": "Test Customer"}}],
-                                    "messages": [{"from": phone, "id": msg_id, **msg_body}],
-                                }
-                            }
-                        ]
-                    }
-                ]
-            },
-        )
+    assert _send_wa_event(wa_client, phone, "wamid.m1", {"type": "text", "text": {"body": "Hi"}}).status_code == 200
+    assert _send_wa_event(wa_client, phone, "wamid.m1", {"type": "text", "text": {"body": "Hi"}}).status_code == 200
+    assert _send_wa_event(wa_client, phone, "wamid.m2", {"type": "interactive", "interactive": {"type": "list_reply", "list_reply": {"id": "menu_browse"}}}).status_code == 200
+    assert _send_wa_event(wa_client, phone, "wamid.m3", {"type": "interactive", "interactive": {"type": "list_reply", "list_reply": {"id": f"prod_{prod_id}"}}}).status_code == 200
 
-    assert send_ev("wamid.101", {"type": "text", "text": {"body": "Hi"}}).status_code == 200
-    assert send_ev("wamid.101", {"type": "text", "text": {"body": "Hi"}}).status_code == 200
-    assert send_ev("wamid.102", {"type": "interactive", "interactive": {"type": "list_reply", "list_reply": {"id": "menu_browse"}}}).status_code == 200
-    assert send_ev("wamid.103", {"type": "interactive", "interactive": {"type": "list_reply", "list_reply": {"id": f"prod_{prod_id}"}}}).status_code == 200
-    assert send_ev("wamid.104", {"type": "text", "text": {"body": "2"}}).status_code == 200
-    assert send_ev("wamid.105", {"type": "interactive", "interactive": {"type": "button_reply", "button_reply": {"id": "checkout_pickup"}}}).status_code == 200
-    assert send_ev("wamid.106", {"type": "text", "text": {"body": "Tomorrow 5 PM"}}).status_code == 200
-    assert send_ev("wamid.107", {"type": "interactive", "interactive": {"type": "button_reply", "button_reply": {"id": "confirm_order"}}}).status_code == 200
+    db = get_session_factory()()
+    conv = db.query(Conversation).filter(Conversation.whatsapp_number == phone).first()
+    assert conv.state == "SELECT_VARIANT"
+    db.close()
+
+    assert _send_wa_event(wa_client, phone, "wamid.m4", {"type": "interactive", "interactive": {"type": "button_reply", "button_reply": {"id": f"var_{one_kg_id}"}}}).status_code == 200
+    assert _send_wa_event(wa_client, phone, "wamid.m5", {"type": "text", "text": {"body": "2"}}).status_code == 200
+
+    db = get_session_factory()()
+    conv = db.query(Conversation).filter(Conversation.whatsapp_number == phone).first()
+    cart = json.loads(conv.context_json)["cart"]
+    assert cart[0]["variant_id"] == one_kg_id
+    assert cart[0]["weight"] == "1 KG"
+    assert cart[0]["quantity"] == 2
+    assert db.query(MessageLog).filter(MessageLog.whatsapp_message_id == "wamid.m1").count() == 1
+    db.close()
+
+    assert _send_wa_event(wa_client, phone, "wamid.m6", {"type": "interactive", "interactive": {"type": "button_reply", "button_reply": {"id": "checkout_pickup"}}}).status_code == 200
+    assert _send_wa_event(wa_client, phone, "wamid.m7", {"type": "text", "text": {"body": "Tomorrow 5 PM"}}).status_code == 200
+    assert _send_wa_event(wa_client, phone, "wamid.m8", {"type": "interactive", "interactive": {"type": "button_reply", "button_reply": {"id": "confirm_order"}}}).status_code == 200
+    assert _send_wa_event(wa_client, phone, "wamid.m8", {"type": "interactive", "interactive": {"type": "button_reply", "button_reply": {"id": "confirm_order"}}}).status_code == 200
+
+    db = get_session_factory()()
+    orders = db.query(Order).filter(Order.idempotency_key == f"wa:{phone}:wamid.m8").all()
+    assert len(orders) == 1
+    assert float(orders[0].final_total) == 1900.0
+    assert orders[0].total_quantity == 2
+    order_items = db.query(OrderItem).filter(OrderItem.order_id == orders[0].id).all()
+    assert len(order_items) == 1
+    assert order_items[0].selected_weight == "1 KG"
+    assert float(order_items[0].unit_price_snapshot) == 950.0
+    db.close()
+
+
+def test_whatsapp_stock_validation_blocks_over_order(wa_client, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "whatsapp_app_secret", "")
+    monkeypatch.setattr(settings, "whatsapp_access_token", "")
+
+    prod_id, variants = _get_or_create_product(
+        "GK-STOCK-01",
+        "Limited Pastry",
+        [{"weight": "500 GM", "price": 400.0, "is_made_to_order": False, "stock_quantity": 2}],
+    )
+    vid = variants[0][0]
+    phone = "919900001122"
+
+    assert _send_wa_event(wa_client, phone, "wamid.s1", {"type": "text", "text": {"body": "Hi"}}).status_code == 200
+    assert _send_wa_event(wa_client, phone, "wamid.s2", {"type": "interactive", "interactive": {"type": "list_reply", "list_reply": {"id": "menu_browse"}}}).status_code == 200
+    assert _send_wa_event(wa_client, phone, "wamid.s3", {"type": "interactive", "interactive": {"type": "list_reply", "list_reply": {"id": f"prod_{prod_id}"}}}).status_code == 200
+    assert _send_wa_event(wa_client, phone, "wamid.s4", {"type": "text", "text": {"body": "5"}}).status_code == 200
+
+    db = get_session_factory()()
+    conv = db.query(Conversation).filter(Conversation.whatsapp_number == phone).first()
+    assert conv.state == "SELECT_QUANTITY"
+    assert "cart" not in json.loads(conv.context_json)
+    v = db.query(ProductVariant).filter(ProductVariant.id == vid).first()
+    assert v.stock_quantity == 2
+    db.close()
+
+
+def test_internal_endpoints_require_api_key(wa_client, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "whatsapp_access_token", "")
+
+    db = get_session_factory()()
+    req = db.query(CustomCakeRequest).filter(CustomCakeRequest.request_code == "BB-CUSTOM-AUTH1").first()
+    if not req:
+        db.add(CustomCakeRequest(request_code="BB-CUSTOM-AUTH1", whatsapp_number="919111222333", status="QUOTE_PENDING"))
+        db.commit()
+    db.close()
+
+    status_payload = {"whatsapp_number": "919111222333", "order_id": "BB1001", "new_status": "PREPARING"}
+    quote_payload = {"request_code": "BB-CUSTOM-AUTH1", "quoted_price": 1500.0, "cake_summary": "2 KG Chocolate"}
+
+    monkeypatch.setattr(settings, "internal_api_key", "")
+    assert wa_client.post("/api/v1/whatsapp/internal/order-status-changed", json=status_payload).status_code == 503
+    assert wa_client.post("/api/v1/whatsapp/internal/quotation-created", json=quote_payload).status_code == 503
+
+    monkeypatch.setattr(settings, "internal_api_key", "super-secret-test-key")
+    assert wa_client.post("/api/v1/whatsapp/internal/order-status-changed", json=status_payload).status_code == 401
+    assert wa_client.post(
+        "/api/v1/whatsapp/internal/order-status-changed",
+        json=status_payload,
+        headers={"X-Internal-API-Key": "wrong-key"},
+    ).status_code == 401
+    assert wa_client.post(
+        "/api/v1/whatsapp/internal/quotation-created",
+        json=quote_payload,
+        headers={"X-Internal-API-Key": "wrong-key"},
+    ).status_code == 401
+
+    assert wa_client.post(
+        "/api/v1/whatsapp/internal/order-status-changed",
+        json=status_payload,
+        headers={"X-Internal-API-Key": "super-secret-test-key"},
+    ).status_code == 200
+    assert wa_client.post(
+        "/api/v1/whatsapp/internal/quotation-created",
+        json=quote_payload,
+        headers={"X-Internal-API-Key": "super-secret-test-key"},
+    ).status_code == 200

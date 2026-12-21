@@ -53,74 +53,100 @@ class OrderService:
             if existing:
                 return existing
 
+        if not items:
+            raise ValueError("Order must contain at least one item.")
+
         customer = self.customers.get_or_create_by_phone(whatsapp_number, name=customer_name)
         subtotal = Decimal("0.00")
         total_qty = 0
         order_items: list[OrderItem] = []
 
-        for req_item in items:
-            product = self.db.query(Product).filter(Product.id == req_item["product_id"]).first()
-            if not product or not product.is_active:
-                raise ValueError(f"Product {req_item['product_id']} is not available.")
+        try:
+            for req_item in items:
+                product = self.db.query(Product).filter(Product.id == req_item["product_id"]).first()
+                if not product or not product.is_active:
+                    raise ValueError(f"Product {req_item['product_id']} is not available.")
 
-            weight = req_item["selected_weight"].strip().upper()
-            variant = (
-                self.db.query(ProductVariant)
-                .filter(ProductVariant.product_id == product.id, ProductVariant.weight == weight)
-                .first()
-            )
-            if not variant or variant.price is None:
-                raise ValueError(f"Price not configured for {product.product_code} ({weight}).")
+                variant_id = req_item.get("variant_id")
+                raw_weight = req_item.get("selected_weight")
 
-            qty = int(req_item["quantity"])
-            if qty <= 0:
-                raise ValueError("Quantity must be positive.")
+                if variant_id is not None:
+                    variant = (
+                        self.db.query(ProductVariant)
+                        .filter(
+                            ProductVariant.id == int(variant_id),
+                            ProductVariant.product_id == product.id,
+                        )
+                        .first()
+                    )
+                    if not variant:
+                        raise ValueError(f"Variant {variant_id} not found for {product.product_code}.")
+                elif raw_weight:
+                    weight = str(raw_weight).strip().upper()
+                    variant = (
+                        self.db.query(ProductVariant)
+                        .filter(ProductVariant.product_id == product.id, ProductVariant.weight == weight)
+                        .first()
+                    )
+                else:
+                    raise ValueError(f"Variant or weight is required for {product.product_code}.")
 
-            ok, msg = self.inventory.check_availability(variant, qty)
-            if not ok:
-                raise ValueError(msg)
+                if not variant or variant.price is None:
+                    label = raw_weight or variant_id
+                    raise ValueError(f"Price not configured for {product.product_code} ({label}).")
 
-            unit_price = Decimal(variant.price)
-            line_total = unit_price * qty
-            subtotal += line_total
-            total_qty += qty
+                qty = int(req_item["quantity"])
+                if qty <= 0:
+                    raise ValueError("Quantity must be positive.")
 
-            order_items.append(
-                OrderItem(
-                    product_id=product.id,
-                    product_code=product.product_code,
-                    product_name_snapshot=product.name or product.product_code,
-                    selected_weight=weight,
-                    quantity=qty,
-                    unit_price_snapshot=unit_price,
-                    line_total=line_total,
+                ok, msg = self.inventory.check_availability(variant, qty)
+                if not ok:
+                    raise ValueError(msg)
+
+                unit_price = Decimal(variant.price)
+                line_total = unit_price * qty
+                subtotal += line_total
+                total_qty += qty
+
+                order_items.append(
+                    OrderItem(
+                        product_id=product.id,
+                        product_code=product.product_code,
+                        product_name_snapshot=product.name or product.product_code,
+                        selected_weight=variant.weight,
+                        quantity=qty,
+                        unit_price_snapshot=unit_price,
+                        line_total=line_total,
+                    )
                 )
-            )
-            self.inventory.adjust_stock(variant.id, -qty, f"Order deduction", commit=False)
+                self.inventory.adjust_stock(variant.id, -qty, f"Order deduction", commit=False)
 
-        order_number = f"BB{uuid.uuid4().hex[:6].upper()}"
-        order = Order(
-            order_number=order_number,
-            customer_id=customer.id,
-            total_quantity=total_qty,
-            subtotal=subtotal,
-            additional_charges=Decimal("0.00"),
-            discount=Decimal("0.00"),
-            final_total=subtotal,
-            fulfilment_type=fulfilment_type,
-            delivery_address=delivery_address,
-            requested_datetime=requested_datetime,
-            order_source=order_source,
-            idempotency_key=idempotency_key,
-        )
-        self.db.add(order)
-        self.db.flush()
-        for oi in order_items:
-            oi.order_id = order.id
-            self.db.add(oi)
-        self.db.commit()
-        self.db.refresh(order)
-        return order
+            order_number = f"BB{uuid.uuid4().hex[:6].upper()}"
+            order = Order(
+                order_number=order_number,
+                customer_id=customer.id,
+                total_quantity=total_qty,
+                subtotal=subtotal,
+                additional_charges=Decimal("0.00"),
+                discount=Decimal("0.00"),
+                final_total=subtotal,
+                fulfilment_type=fulfilment_type,
+                delivery_address=delivery_address,
+                requested_datetime=requested_datetime,
+                order_source=order_source,
+                idempotency_key=idempotency_key,
+            )
+            self.db.add(order)
+            self.db.flush()
+            for oi in order_items:
+                oi.order_id = order.id
+                self.db.add(oi)
+            self.db.commit()
+            self.db.refresh(order)
+            return order
+        except Exception:
+            self.db.rollback()
+            raise
 
     def update_status(self, order_id: int, new_status: str) -> Order:
         order = self.get_by_id(order_id)
