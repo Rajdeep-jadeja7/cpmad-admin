@@ -35,6 +35,18 @@ class Settings(BaseSettings):
     admin_app_url: str = "https://admin.bakebridge.shop"
     jwks_cache_ttl_seconds: int = 3600
 
+    # WhatsApp Cloud API & Storage
+    whatsapp_verify_token: str = "bakebridge_verify_token"
+    whatsapp_access_token: str = ""
+    whatsapp_phone_number_id: str = ""
+    whatsapp_api_version: str = "v21.0"
+    whatsapp_app_secret: str = ""
+    whatsapp_business_account_id: str = ""
+    supabase_storage_bucket: str = "custom-cake-images"
+    main_backend_base_url: str = "http://localhost:8000"
+    internal_api_key: str = ""
+    use_mock_main_backend: bool = True
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: Any) -> list[str]:
