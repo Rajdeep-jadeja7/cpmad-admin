@@ -19,7 +19,7 @@ class ConversationFlow:
         self.db = db
         self.settings = get_settings()
         self.wa = WhatsAppClient(db)
-        self.backend = MainBackendClient()
+        self.backend = MainBackendClient(db)
         self.media = MediaService()
         self.storage = SupabaseStorageService()
 

@@ -4,6 +4,7 @@ from app.models.admin_user import (
     AdminUser,
     AdminVerifiedSession,
 )
+from app.models.bakery import Category, InventoryTransaction, Order, OrderItem, Product, ProductVariant
 from app.models.conversation import Conversation, Customer, MessageLog, WebhookEvent
 from app.models.custom_cake import CustomCakeImage, CustomCakeRequest, SupportTicket
 
@@ -12,6 +13,12 @@ __all__ = [
     "Admin2faChallenge",
     "AdminVerifiedSession",
     "AdminAuditLog",
+    "Category",
+    "Product",
+    "ProductVariant",
+    "InventoryTransaction",
+    "Order",
+    "OrderItem",
     "Customer",
     "Conversation",
     "MessageLog",

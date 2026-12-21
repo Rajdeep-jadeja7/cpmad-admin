@@ -1,101 +1,90 @@
 import uuid
-import httpx
+from sqlalchemy.orm import Session
 
-from app.core.config import get_settings
-
-_MOCK_PRODUCTS = [
-    {"id": 1, "name": "Belgian Chocolate Truffle", "category": "Chocolate Cakes", "weight": "500g", "price": 550.0, "available": True},
-    {"id": 2, "name": "Classic Pineapple", "category": "Birthday Cakes", "weight": "500g", "price": 450.0, "available": True},
-    {"id": 3, "name": "Red Velvet Cream Cheese", "category": "Birthday Cakes", "weight": "1kg", "price": 950.0, "available": True},
-    {"id": 4, "name": "Vanilla Bean Pastry", "category": "Pastries", "weight": "1 pc", "price": 75.0, "available": True},
-]
-_MOCK_ORDERS: dict[str, dict] = {}
+from app.services.customer_service import normalize_phone
+from app.services.order_service import OrderService
+from app.services.product_service import ProductService
 
 
 class MainBackendClient:
-    """Adapter for communicating with the authoritative Main BakeBridge Backend."""
+    """Direct in-process adapter connecting WhatsApp to shared BakeBridge services."""
 
-    def __init__(self):
-        settings = get_settings()
-        self.use_mock = settings.use_mock_main_backend
-        self.base_url = settings.main_backend_base_url.rstrip("/")
-        self.headers = {"X-Internal-API-Key": settings.internal_api_key} if settings.internal_api_key else {}
+    def __init__(self, db: Session):
+        self.db = db
+        self.products = ProductService(db)
+        self.orders = OrderService(db)
+
+    def _serialize_product(self, p) -> dict:
+        priced_variants = [v for v in p.variants if v.price is not None and v.is_available]
+        first_variant = priced_variants[0] if priced_variants else (p.variants[0] if p.variants else None)
+        return {
+            "id": p.id,
+            "product_code": p.product_code,
+            "name": p.name or p.product_code,
+            "weight": first_variant.weight if first_variant else "500 GM",
+            "price": float(first_variant.price) if first_variant and first_variant.price is not None else 0.0,
+            "available": p.is_active and bool(priced_variants),
+            "variants": [
+                {"weight": v.weight, "price": float(v.price) if v.price is not None else None, "is_available": v.is_available}
+                for v in p.variants
+            ],
+        }
 
     async def get_products(self) -> list[dict]:
-        if self.use_mock:
-            return [p for p in _MOCK_PRODUCTS if p["available"]]
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"{self.base_url}/api/products", headers=self.headers)
-            resp.raise_for_status()
-            return resp.json()
+        return [self._serialize_product(p) for p in self.products.list_products(active_only=True)]
 
     async def get_product(self, product_id: int) -> dict | None:
-        if self.use_mock:
-            return next((p for p in _MOCK_PRODUCTS if p["id"] == product_id), None)
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"{self.base_url}/api/products/{product_id}", headers=self.headers)
-            if resp.status_code == 404:
-                return None
-            resp.raise_for_status()
-            return resp.json()
+        p = self.products.get_by_id(product_id)
+        return self._serialize_product(p) if p else None
+
+    async def get_product_by_code(self, code: str) -> dict | None:
+        p = self.products.get_by_code(code)
+        return self._serialize_product(p) if p else None
 
     async def create_order(self, order_payload: dict) -> dict:
-        if self.use_mock:
-            order_id = f"BB{1000 + len(_MOCK_ORDERS) + 1}"
-            order = {"order_id": order_id, "status": "PENDING", "payment_status": "PAYMENT_PENDING", **order_payload}
-            _MOCK_ORDERS[order_id] = order
-            return order
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(f"{self.base_url}/api/orders", json=order_payload, headers=self.headers)
-            resp.raise_for_status()
-            return resp.json()
+        items = [
+            {
+                "product_id": item["product_id"],
+                "selected_weight": item.get("weight") or item.get("selected_weight") or "500 GM",
+                "quantity": item["quantity"],
+            }
+            for item in order_payload.get("items", [])
+        ]
+        order = self.orders.create_order(
+            whatsapp_number=order_payload["whatsapp_number"],
+            items=items,
+            fulfilment_type=order_payload.get("fulfilment_type") or "pickup",
+            delivery_address=order_payload.get("fulfilment_details") if order_payload.get("fulfilment_type") == "delivery" else None,
+            requested_datetime=order_payload.get("fulfilment_details") if order_payload.get("fulfilment_type") != "delivery" else None,
+            customer_name=order_payload.get("customer_name"),
+            order_source="whatsapp",
+            idempotency_key=order_payload.get("idempotency_key"),
+        )
+        return {"order_id": order.order_number, "status": order.order_status, "final_total": float(order.final_total)}
 
     async def get_order_status(self, order_id: str, whatsapp_number: str) -> dict | None:
-        if self.use_mock:
-            order = _MOCK_ORDERS.get(order_id.upper())
-            if not order or order.get("whatsapp_number") != whatsapp_number:
-                return None
-            return order
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(
-                f"{self.base_url}/api/orders/{order_id}/status",
-                params={"whatsapp_number": whatsapp_number},
-                headers=self.headers,
-            )
-            if resp.status_code == 404:
-                return None
-            resp.raise_for_status()
-            return resp.json()
+        order = self.orders.get_by_order_number(order_id)
+        if not order:
+            return None
+        from app.models.conversation import Customer
+        cust = self.db.query(Customer).filter(Customer.id == order.customer_id).first()
+        if not cust or cust.whatsapp_number != normalize_phone(whatsapp_number):
+            return None
+        return {"order_id": order.order_number, "status": order.order_status}
 
     async def cancel_order(self, order_id: str, whatsapp_number: str) -> dict:
-        if self.use_mock:
-            order = _MOCK_ORDERS.get(order_id.upper())
-            if not order or order.get("whatsapp_number") != whatsapp_number:
-                return {"cancelled": False, "reason": "Order not found."}
-            if order["status"] in {"DISPATCHED", "COMPLETED", "CANCELLED"}:
-                return {"cancelled": False, "reason": f"Order cannot be cancelled in {order['status']} state."}
-            order["status"] = "CANCELLED"
-            return {"cancelled": True, "order_id": order_id.upper(), "status": "CANCELLED"}
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                f"{self.base_url}/api/orders/{order_id}/cancel",
-                json={"whatsapp_number": whatsapp_number},
-                headers=self.headers,
-            )
-            resp.raise_for_status()
-            return resp.json()
+        order = self.orders.get_by_order_number(order_id)
+        if not order:
+            return {"cancelled": False, "reason": "Order not found."}
+        from app.models.conversation import Customer
+        cust = self.db.query(Customer).filter(Customer.id == order.customer_id).first()
+        if not cust or cust.whatsapp_number != normalize_phone(whatsapp_number):
+            return {"cancelled": False, "reason": "Order not found."}
+        try:
+            updated = self.orders.cancel_order(order.id)
+            return {"cancelled": True, "order_id": updated.order_number, "status": updated.order_status}
+        except ValueError as exc:
+            return {"cancelled": False, "reason": str(exc)}
 
     async def create_order_from_custom_cake(self, request_code: str, payload: dict) -> dict:
-        if self.use_mock:
-            order_id = f"BB-C-{uuid.uuid4().hex[:6].upper()}"
-            order = {"order_id": order_id, "status": "CONFIRMED", "request_code": request_code, **payload}
-            _MOCK_ORDERS[order_id] = order
-            return order
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                f"{self.base_url}/api/custom-cake-requests/{request_code}/approval",
-                json=payload,
-                headers=self.headers,
-            )
-            resp.raise_for_status()
-            return resp.json()
+        return {"order_id": f"BB-C-{uuid.uuid4().hex[:6].upper()}", "status": "CONFIRMED", "request_code": request_code}
